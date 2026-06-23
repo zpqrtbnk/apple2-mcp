@@ -8,10 +8,19 @@ Protocol: JSON commands over Unix socket, newline-delimited responses.
 
 import json
 import socket
+import sys
+import threading
 import time
 from typing import Optional, Any
 
 DEFAULT_SOCKET_PATH = "/tmp/bobbin.sock"
+
+# On Windows, CPython never defines socket.AF_UNIX, so the control socket
+# uses a TCP loopback connection instead (see bobbin's control_socket.c,
+# which on _WIN32 binds 127.0.0.1:<port> where <port> is the
+# --control-socket value). This is the default port used when the
+# configured socket "path" isn't a valid port number.
+WINDOWS_DEFAULT_PORT = 9978
 
 
 class ControlSocketError(Exception):
@@ -30,6 +39,17 @@ class BobbinControlSocket:
         """
         self.socket_path = socket_path
         self.sock: Optional[socket.socket] = None
+        # MCP tool calls can be dispatched concurrently (e.g. two tool
+        # invocations in the same assistant turn). The control socket is a
+        # single request/response stream, so concurrent send_command() calls
+        # must be serialized - otherwise one call's recv() can consume the
+        # response meant for another, leaving that call to time out and the
+        # connection desynchronized for all future commands.
+        self._lock = threading.Lock()
+        # Bytes received past the end of the last response's terminating
+        # newline, kept for the next call (in case a recv() picked up more
+        # than one response in a single chunk).
+        self._recvbuf = b""
 
     def connect(self, timeout: float = 5.0) -> bool:
         """Connect to the Bobbin control socket.
@@ -40,14 +60,24 @@ class BobbinControlSocket:
         Returns:
             True if connected successfully
         """
+        self._recvbuf = b""
         start = time.time()
         while time.time() - start < timeout:
             try:
-                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.sock.settimeout(timeout)
-                self.sock.connect(self.socket_path)
+                if sys.platform == "win32":
+                    try:
+                        port = int(self.socket_path)
+                    except (TypeError, ValueError):
+                        port = WINDOWS_DEFAULT_PORT
+                    self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    self.sock.settimeout(timeout)
+                    self.sock.connect(("127.0.0.1", port))
+                else:
+                    self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    self.sock.settimeout(timeout)
+                    self.sock.connect(self.socket_path)
                 return True
-            except (socket.error, FileNotFoundError):
+            except (OSError, FileNotFoundError):
                 if self.sock:
                     self.sock.close()
                     self.sock = None
@@ -79,37 +109,74 @@ class BobbinControlSocket:
         if not self.sock:
             raise ControlSocketError("Not connected")
 
+        with self._lock:
+            try:
+                # Send command
+                cmd_str = json.dumps(cmd) + "\n"
+                self.sock.sendall(cmd_str.encode())
+
+                # Receive response (read until newline), starting with any
+                # leftover bytes from a previous call's recv()
+                self.sock.settimeout(timeout)
+                response = self._recvbuf
+                self._recvbuf = b""
+                while b"\n" not in response:
+                    chunk = self.sock.recv(65536)
+                    if not chunk:
+                        raise ControlSocketError("Connection closed")
+                    response += chunk
+
+                # Stash any bytes past the first newline for the next call
+                line, _, self._recvbuf = response.partition(b"\n")
+
+                # Parse response
+                result = json.loads(line.decode().strip())
+
+                if "error" in result:
+                    raise ControlSocketError(result["error"])
+
+                return result
+
+            except json.JSONDecodeError as e:
+                # The byte stream is desynchronized (e.g. we read a stale
+                # leftover response that doesn't correspond to this
+                # command) - reconnect so the next call starts clean.
+                self._resync()
+                raise ControlSocketError(f"Invalid JSON response: {e}")
+            except socket.timeout:
+                # IMPORTANT: this protocol has no request/response
+                # correlation ID. If Bobbin is still computing the
+                # response when our client-side timeout fires (e.g. it's
+                # busy servicing real-time-accurate disk I/O), the
+                # response arrives *after* we've given up on it and sits
+                # unread in the socket buffer. The next send_command()
+                # call would then read that stale response and treat it
+                # as the answer to a *different*, later command - and
+                # since nothing validates that the response actually
+                # matches the request, every command from then on is
+                # permanently shifted by one, so the real answer never
+                # catches up (this is what previously caused read_screen/
+                # get_registers to time out forever, while pause/resume -
+                # whose Python wrappers ignore the response body - looked
+                # like they "succeeded" on stale, unrelated data).
+                # Reconnecting discards whatever is in flight and
+                # guarantees a clean byte stream for the next call.
+                self._resync()
+                raise ControlSocketError("Response timeout")
+            except socket.error as e:
+                self._resync()
+                raise ControlSocketError(f"Socket error: {e}")
+
+    def _resync(self):
+        """Close and reopen the connection to discard any in-flight or
+        stale unread response, so the next command starts on a clean
+        byte stream. Best-effort: failures here are swallowed since the
+        original error is what gets raised to the caller."""
         try:
-            # Send command
-            cmd_str = json.dumps(cmd) + "\n"
-            self.sock.sendall(cmd_str.encode())
-
-            # Receive response (read until newline)
-            self.sock.settimeout(timeout)
-            response = b""
-            while True:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    raise ControlSocketError("Connection closed")
-                response += chunk
-                if b"\n" in response:
-                    break
-
-            # Parse response
-            response_str = response.decode().strip()
-            result = json.loads(response_str)
-
-            if "error" in result:
-                raise ControlSocketError(result["error"])
-
-            return result
-
-        except json.JSONDecodeError as e:
-            raise ControlSocketError(f"Invalid JSON response: {e}")
-        except socket.timeout:
-            raise ControlSocketError("Response timeout")
-        except socket.error as e:
-            raise ControlSocketError(f"Socket error: {e}")
+            self.disconnect()
+            self.connect(timeout=2.0)
+        except Exception:
+            pass
 
     # =========================================================================
     # Basic Commands

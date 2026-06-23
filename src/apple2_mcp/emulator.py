@@ -17,6 +17,7 @@ import atexit
 import os
 import re
 import signal
+import sys
 import time
 import shutil
 from pathlib import Path
@@ -41,16 +42,19 @@ def _kill_stale_bobbin():
         try:
             with open(BOBBIN_PID_FILE, 'r') as f:
                 pid = int(f.read().strip())
-            # Check if process exists
+            # Check if process exists. On Windows, os.kill(pid, 0) raises
+            # OSError (WinError 87) rather than ProcessLookupError for a
+            # nonexistent pid.
             os.kill(pid, 0)
             # Process exists, try graceful then forceful kill
             try:
                 os.kill(pid, signal.SIGTERM)
                 time.sleep(0.5)
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
+                if hasattr(signal, 'SIGKILL'):
+                    os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
                 pass  # Already dead
-        except (ValueError, ProcessLookupError, FileNotFoundError, PermissionError):
+        except (ValueError, ProcessLookupError, FileNotFoundError, PermissionError, OSError):
             pass  # PID invalid or process doesn't exist
         finally:
             try:
@@ -75,13 +79,44 @@ def _remove_pid_file():
     except OSError:
         pass
 
-# Default control socket path
-DEFAULT_CONTROL_SOCKET = "/tmp/bobbin.sock"
+# Default control socket. On Windows, bobbin's control socket is a TCP
+# loopback socket (AF_UNIX isn't usable from Python on Windows), and
+# --control-socket takes a port number instead of a filesystem path.
+if sys.platform == "win32":
+    DEFAULT_CONTROL_SOCKET = "9978"
+else:
+    DEFAULT_CONTROL_SOCKET = "/tmp/bobbin.sock"
 
 
 class BobbinError(Exception):
     """Error from Bobbin emulator."""
     pass
+
+
+class _PopenSpawn(popen_spawn.PopenSpawn):
+    """PopenSpawn plus the bits of pexpect.spawn's process-control API
+    that Emulator relies on. Pipe-based, so it works on Windows where
+    pexpect.spawn (PTY-based) doesn't exist."""
+
+    def isalive(self) -> bool:
+        return self.proc.poll() is None
+
+    def terminate(self, force: bool = False) -> bool:
+        if self.isalive():
+            self.proc.terminate()
+            if force:
+                time.sleep(self.delayafterterminate)
+                if self.isalive():
+                    self.proc.kill()
+        return not self.isalive()
+
+    def setecho(self, state: bool) -> None:
+        pass  # no PTY echo to control over pipes
+
+    def sendcontrol(self, char: str) -> int:
+        # Sends the raw control byte as input data (e.g. 'c' -> 0x03).
+        # Unlike a PTY, this is NOT delivered as a signal to the child.
+        return self.send(chr(ord(char.lower()) - ord('a') + 1))
 
 
 class Emulator:
@@ -103,7 +138,7 @@ class Emulator:
             control_socket: Path to control socket. Set to None to disable.
         """
         self.bobbin_path = bobbin_path or self._find_bobbin()
-        self.process: Optional[pexpect.spawn] = None
+        self.process: Optional[_PopenSpawn] = None
         self.in_debugger = False
         self.machine_type = "enhanced"
         self.control_socket_path = control_socket
@@ -174,22 +209,32 @@ class Emulator:
         if self.control_socket_path:
             cmd.extend(["--control-socket", self.control_socket_path])
 
-        # Start process with PTY
-        self.process = pexpect.spawn(
-            cmd[0],
-            cmd[1:],
+        # Start process over pipes (no PTY required - works on Windows)
+        # cwd=bobbin's own directory: bobbin resolves its ROM search path
+        # from argv[0] by splitting on '/', which fails on Windows paths
+        # (backslashes), falling back to "./roms" relative to cwd.
+        self.process = _PopenSpawn(
+            cmd,
             encoding='latin-1',  # Apple II uses high-bit ASCII
             timeout=timeout,
-            ignore_sighup=True,
+            cwd=os.path.dirname(self.bobbin_path),
         )
-        self.process.setecho(False)
+        # Bobbin's debugger reads commands with fgets(), which only strips a
+        # trailing '\n'. os.linesep ('\r\n' on Windows) would leave a stray
+        # '\r' and break exact-match commands like "help"/"q".
+        self.process.linesep = '\n'
 
         # Track PID for cleanup on restart
         _write_pid_file(self.process.pid)
 
         # Wait for the BASIC prompt (] at start of line) if requested
         # Use \n] pattern to match the actual BASIC prompt, not ] in Bobbin banner
-        if wait_for_prompt:
+        #
+        # NOTE: when --control-socket is set and stdin is not a tty (always true
+        # for _PopenSpawn pipes), bobbin's simple interface runs in headless mode
+        # and never prints the BASIC banner/prompt to stdout - readiness is
+        # signaled via the control socket connect+ping below instead.
+        if wait_for_prompt and not self.control_socket_path:
             try:
                 self.process.expect(r'\n\]', timeout=timeout)
             except pexpect.TIMEOUT:
@@ -221,13 +266,17 @@ class Emulator:
         if self.control_socket_path:
             time.sleep(0.3)  # Give socket time to initialize
             self.control_socket = BobbinControlSocket(self.control_socket_path)
-            if self.control_socket.connect(timeout=2.0):
+            connect_timeout = timeout if wait_for_prompt else 2.0
+            if self.control_socket.connect(timeout=connect_timeout):
                 try:
                     self.control_socket.ping()
                 except ControlSocketError:
                     self.control_socket = None
             else:
                 self.control_socket = None
+
+            if wait_for_prompt and self.control_socket is None:
+                raise BobbinError("Timeout waiting for control socket")
 
         return (self.process.before or "") + "]"
 
@@ -1194,8 +1243,71 @@ class Emulator:
         except ControlSocketError as e:
             return {"error": str(e)}
 
+    def _debugger_console_command(self, cmd: str, timeout: float = 10.0) -> str:
+        """Run one command through bobbin's plain stdin/stdout debugger
+        console, entered via the in-band 0x1C trigger byte that
+        simple.c's read_char() recognizes.
+
+        This is deliberately independent of enter_debugger()/Ctrl-C:
+        that path relies on delivering a real SIGINT, which doesn't
+        happen over a non-PTY pipe (the only transport available here,
+        and on Windows generally), so it does not reliably enter the
+        debugger. The 0x1C byte is recognized directly in bobbin's
+        input-handling loop regardless of tty/signal delivery.
+
+        Bobbin always prints the register/state banner and a fresh
+        "BOBBIN> " prompt immediately on debugger entry, before it
+        reads the command line -- so that text is already flushed by
+        the time our command runs. Since save-state/load-state (like
+        all single-shot debugger commands) exit the debugger again as
+        soon as they're handled, no further prompt is printed; we
+        match on the command's own "Success:"/"ERR:" response line.
+        """
+        if not self.is_running:
+            raise BobbinError("Emulator not running")
+
+        self.process.send("\x1c" + cmd + "\n")
+        try:
+            self.process.expect(r"(?:Success|ERR):[^\r\n]*", timeout=timeout)
+            return self.process.after
+        except pexpect.TIMEOUT:
+            return self.process.before or ""
+
     def save_state_ram(self, filepath: str) -> dict:
-        return {"error": "not implemented"}
+        """Save CPU registers + first 64K of RAM + soft switches to a
+        file, via bobbin's "save-state" debugger console command.
+
+        Unlike save_state(), this does not require a control socket
+        (it talks to bobbin's own stdin/stdout debugger console), but
+        it only covers the first 64K of RAM -- no //e auxiliary memory
+        bank. Restoring with load_state_ram() is exact within that
+        scope: CPU registers, RAM (including language-card banks,
+        which live in this same 64K), and the soft switches that
+        govern how that RAM is banked/displayed.
+
+        Args:
+            filepath: Output file path
+
+        Returns:
+            Dict with ok=True on success, or error message
+        """
+        out = self._debugger_console_command(f"save-state {filepath}")
+        if out.startswith("Success"):
+            return {"ok": True, "path": filepath}
+        return {"error": out.strip() or "no response from debugger console"}
 
     def load_state_ram(self, filepath: str) -> dict:
-        return {"error": "not implemented"}
+        """Load CPU registers + first 64K of RAM + soft switches from a
+        file saved by save_state_ram(), via bobbin's "load-state"
+        debugger console command.
+
+        Args:
+            filepath: State file to load
+
+        Returns:
+            Dict with ok=True on success, or error message
+        """
+        out = self._debugger_console_command(f"load-state {filepath}")
+        if out.startswith("Success"):
+            return {"ok": True, "path": filepath}
+        return {"error": out.strip() or "no response from debugger console"}
