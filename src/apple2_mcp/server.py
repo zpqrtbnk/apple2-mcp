@@ -803,6 +803,43 @@ async def list_tools() -> list[Tool]:
             }
         ),
 
+        # Disk Drive Control (live emulator)
+        Tool(
+            name="disk_insert",
+            description="Insert a disk image into the running emulator's drive (hot-swap, no reboot needed).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the disk image file (.dsk, .po, .nib, etc.)"
+                    },
+                    "drive": {
+                        "type": "integer",
+                        "enum": [1, 2],
+                        "default": 1,
+                        "description": "Drive number (1 or 2)"
+                    }
+                },
+                "required": ["path"]
+            }
+        ),
+        Tool(
+            name="disk_eject",
+            description="Eject the disk currently in the specified drive of the running emulator.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "drive": {
+                        "type": "integer",
+                        "enum": [1, 2],
+                        "default": 1,
+                        "description": "Drive number (1 or 2)"
+                    }
+                }
+            }
+        ),
+
         # ProDOS Disk Tools
         Tool(
             name="prodos_list",
@@ -1875,6 +1912,25 @@ async def _call_tool_impl(name: str, args: dict[str, Any]) -> str:
 
         else:
             return f"Error: Unknown disk format for {disk_filename}. Expected DOS 3.3 or ProDOS."
+
+    # --- Disk Drive Control ---
+    elif name == "disk_insert":
+        path = args["path"]
+        drive = args.get("drive", 1)
+        p = Path(path).resolve()
+        if not p.exists():
+            return f"ERROR: Disk image not found: {path}"
+        if emu.control_socket is None:
+            return "ERROR: Emulator not running or control socket unavailable. Call boot first."
+        emu.control_socket.disk_insert(str(p), drive=drive)
+        return f"Inserted {p.name} into drive {drive}"
+
+    elif name == "disk_eject":
+        drive = args.get("drive", 1)
+        if emu.control_socket is None:
+            return "ERROR: Emulator not running or control socket unavailable. Call boot first."
+        emu.control_socket.disk_eject(drive=drive)
+        return f"Ejected disk from drive {drive}"
 
     # --- ProDOS Disk Tools ---
     elif name == "prodos_list":
