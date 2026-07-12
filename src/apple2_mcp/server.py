@@ -2401,7 +2401,20 @@ def annotate_tokenized(data: list[int]) -> str:
 
 def main():
     """Run the MCP server."""
+    import argparse
     import asyncio
+
+    parser = argparse.ArgumentParser(description="Apple II MCP Server")
+    parser.add_argument(
+        "--bobbin",
+        metavar="PATH",
+        help="Path to bobbin executable (default: search common locations)",
+    )
+    args = parser.parse_args()
+
+    # Pre-initialize emulator with the provided bobbin path (or auto-detect).
+    global _emulator
+    _emulator = Emulator(bobbin_path=args.bobbin)
 
     async def run():
         async with stdio_server() as (read_stream, write_stream):
