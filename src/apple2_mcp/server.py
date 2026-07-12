@@ -1042,6 +1042,34 @@ async def list_tools() -> list[Tool]:
             }
         ),
         Tool(
+            name="save_state_ram",
+            description="Save CPU registers + first 64K of RAM + soft switches to a file, via bobbin's debugger console (no //e aux memory, no control socket required). Lighter-weight counterpart to save_state.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to save state file (e.g., '/tmp/basic.state')"
+                    }
+                },
+                "required": ["path"]
+            }
+        ),
+        Tool(
+            name="load_state_ram",
+            description="Load a state file saved by save_state_ram, restoring CPU registers, first 64K of RAM, and soft switches via bobbin's debugger console.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to state file to load"
+                    }
+                },
+                "required": ["path"]
+            }
+        ),
+        Tool(
             name="load_basic_env",
             description="Instantly load a pre-baked BASIC environment (Apple //e at ] prompt). Much faster than boot.",
             inputSchema={
@@ -2198,6 +2226,22 @@ RESULT_BTN = $0304
         if result.get("ok"):
             version = result.get("version", 1)
             return f"State loaded from: {path} (version {version})"
+        else:
+            return f"Failed to load state: {result.get('error', 'unknown error')}"
+
+    elif name == "save_state_ram":
+        path = args["path"]
+        result = emu.save_state_ram(path)
+        if result.get("ok"):
+            return f"State (64K RAM) saved to: {path}"
+        else:
+            return f"Failed to save state: {result.get('error', 'unknown error')}"
+
+    elif name == "load_state_ram":
+        path = args["path"]
+        result = emu.load_state_ram(path)
+        if result.get("ok"):
+            return f"State (64K RAM) loaded from: {path}"
         else:
             return f"Failed to load state: {result.get('error', 'unknown error')}"
 

@@ -1193,3 +1193,9 @@ class Emulator:
             return self.control_socket.load_state(filepath)
         except ControlSocketError as e:
             return {"error": str(e)}
+
+    def save_state_ram(self, filepath: str) -> dict:
+        return {"error": "not implemented"}
+
+    def load_state_ram(self, filepath: str) -> dict:
+        return {"error": "not implemented"}
